@@ -176,6 +176,87 @@ function OpsTree({ docs, dirs, actions }: { docs: DocItem[]; dirs: string[]; act
 }
 
 const ACCEPT = '.pdf,.docx,.xlsx,.xls,.csv,.txt,.md';
+const ACCEPTED_EXTENSIONS = new Set(ACCEPT.split(',').map((ext) => ext.slice(1)));
+
+interface UploadCandidate {
+  file: File;
+  directory: string;
+}
+
+interface DroppedContent {
+  files: UploadCandidate[];
+  directories: Set<string>;
+}
+
+function isSupportedFile(file: File): boolean {
+  const extension = file.name.split('.').pop()?.toLowerCase() || '';
+  return ACCEPTED_EXTENSIONS.has(extension);
+}
+
+function joinRelPath(...parts: string[]): string {
+  return parts.map((part) => part.trim()).filter(Boolean).join(' / ');
+}
+
+function readFileEntry(entry: FileSystemFileEntry): Promise<File> {
+  return new Promise((resolve, reject) => entry.file(resolve, reject));
+}
+
+function readDirectoryBatch(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
+  return new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+}
+
+async function walkDroppedEntry(
+  entry: FileSystemEntry,
+  parentParts: string[],
+  result: DroppedContent,
+): Promise<void> {
+  if (entry.isDirectory) {
+    const directoryParts = [...parentParts, entry.name];
+    result.directories.add(directoryParts.join(' / '));
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    const children: FileSystemEntry[] = [];
+    while (true) {
+      const batch = await readDirectoryBatch(reader);
+      if (batch.length === 0) break;
+      children.push(...batch);
+    }
+    for (const child of children) {
+      await walkDroppedEntry(child, directoryParts, result);
+    }
+  } else if (entry.isFile) {
+    result.files.push({
+      file: await readFileEntry(entry as FileSystemFileEntry),
+      directory: parentParts.join(' / '),
+    });
+  }
+}
+
+async function readDroppedContent(dataTransfer: DataTransfer): Promise<DroppedContent> {
+  const result: DroppedContent = { files: [], directories: new Set() };
+  for (const item of Array.from(dataTransfer.items)) {
+    if (item.kind !== 'file') continue;
+    const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+    if (entry) {
+      await walkDroppedEntry(entry, [], result);
+      continue;
+    }
+    const file = item.getAsFile();
+    if (file) {
+      const pathParts = file.webkitRelativePath.split('/').filter(Boolean);
+      result.files.push({
+        file,
+        directory: pathParts.slice(0, -1).join(' / '),
+      });
+    }
+  }
+  if (result.files.length === 0 && result.directories.size === 0) {
+    result.files.push(...Array.from(dataTransfer.files, (file) => ({
+      file,
+      directory: file.webkitRelativePath.split('/').slice(0, -1).filter(Boolean).join(' / '),
+    })));
+  }
+  return result;
+}
 
 function fileIcon(name: string) {
   const ext = name.split('.').pop()?.toLowerCase();
@@ -245,6 +326,7 @@ export default function KnowledgePage() {
   const [totalChunksAll, setTotalChunksAll] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [batchMode, setBatchMode] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const groupInfoCache = useRef<Map<string, DocItem[]>>(new Map());
   const { hasPermission } = useAuthStore();
@@ -379,36 +461,88 @@ export default function KnowledgePage() {
     }
   };
 
-  const handleUploadFiles = async (files: FileList | File[]) => {
-    const list = Array.from(files);
+  const uploadCandidates = async (candidates: UploadCandidate[], skipped = 0) => {
+    const list = candidates.filter(({ file }) => isSupportedFile(file));
     if (list.length === 0) return;
     setUploading({ current: 0, total: list.length });
     let success = 0;
     let fail = 0;
+    let firstError = '';
     for (let i = 0; i < list.length; i++) {
-      const file = list[i];
+      const { file, directory } = list[i];
       setUploading({ current: i + 1, total: list.length });
       try {
-        const res = await uploadFile(file, activeGroup, list.length * 120_000, selectedDir);
+        const res = await uploadFile(
+          file, activeGroup, list.length * 120_000, joinRelPath(selectedDir, directory),
+        );
         if (res.ok) {
           success++;
         } else {
           fail++;
+          firstError ||= res.msg || '上传失败';
         }
-      } catch {
+      } catch (error) {
         fail++;
+        const responseMessage = (error as { response?: { data?: { msg?: string } } })
+          ?.response?.data?.msg;
+        firstError ||= responseMessage || (error instanceof Error ? error.message : '上传失败');
       }
     }
     setUploading(null);
     groupInfoCache.current.delete(activeGroup);
     await loadFiles(activeGroup);
     loadStats();
-    if (fail === 0) {
-      showMsg(`全部上传成功: ${success} 个文件`);
-    } else if (success === 0) {
-      showMsg('全部上传失败');
-    } else {
-      showMsg(`上传完成: ${success} 成功, ${fail} 失败`);
+    const summary = fail === 0
+      ? `全部上传成功：${success} 个文件`
+      : `上传完成：${success} 成功，${fail} 失败${firstError ? `（${firstError}）` : ''}`;
+    showMsg(`${summary}${skipped ? `；${skipped} 个不支持的文件已跳过` : ''}`);
+  };
+
+  const handleUploadFiles = async (files: FileList | File[]) => {
+    const candidates = Array.from(files, (file) => ({ file, directory: '' }));
+    const skipped = candidates.filter(({ file }) => !isSupportedFile(file)).length;
+    await uploadCandidates(candidates, skipped);
+  };
+
+  const handleDrop = async (dataTransfer: DataTransfer) => {
+    if (!canUpload || systemGroup || uploading) return;
+    try {
+      const dropped = await readDroppedContent(dataTransfer);
+      const supportedFiles = dropped.files.filter(({ file }) => isSupportedFile(file));
+      const skipped = dropped.files.length - supportedFiles.length;
+      if (supportedFiles.length === 0) {
+        showMsg('没有可上传的支持格式文件（PDF、Word、Excel、CSV、TXT、Markdown）');
+        return;
+      }
+
+      const directories = new Set(dropped.directories);
+      for (const { directory } of supportedFiles) {
+        const parts = directory.split(' / ').filter(Boolean);
+        for (let i = 1; i <= parts.length; i++) {
+          directories.add(parts.slice(0, i).join(' / '));
+        }
+      }
+      const existingDirs = new Set(activeMeta?.dirs || []);
+      const sortedDirectories = [...directories].sort((a, b) => {
+        const depth = a.split(' / ').length - b.split(' / ').length;
+        return depth || a.localeCompare(b, 'zh', { numeric: true });
+      });
+      for (const directory of sortedDirectories) {
+        const path = joinRelPath(selectedDir, directory);
+        if (existingDirs.has(path)) continue;
+        const parts = path.split(' / ');
+        const name = parts.pop() || '';
+        const parent = parts.join(' / ');
+        const response = await createGroupDir(activeGroup, parent, name);
+        if (!response.ok) {
+          throw new Error(response.msg || `创建目录失败：${path}`);
+        }
+        existingDirs.add(path);
+        if (response.dirs) applyDirs(activeGroup, response.dirs);
+      }
+      await uploadCandidates(supportedFiles, skipped);
+    } catch (error) {
+      showMsg(`文件夹上传失败：${error instanceof Error ? error.message : '读取文件夹失败'}`);
     }
   };
 
@@ -742,7 +876,32 @@ export default function KnowledgePage() {
         </Card>
 
         {/* Right: document list */}
-        <Card className="lg:col-span-3">
+        <Card
+          className="relative lg:col-span-3"
+          onDragOver={(e) => {
+            if (!canUpload || systemGroup || uploading
+              || !Array.from(e.dataTransfer.types).includes('Files')) return;
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+          }}
+          onDrop={(e) => {
+            if (!canUpload || systemGroup) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setDragOver(false);
+            void handleDrop(e.dataTransfer);
+          }}
+        >
+          {dragOver && (
+            <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-background/95 text-primary shadow-lg">
+              <Folder className="size-10" />
+              <p className="text-sm font-medium">松开鼠标，上传文件或文件夹</p>
+              <p className="text-xs text-muted-foreground">文件夹层级会保留；仅上传支持的文档格式</p>
+            </div>
+          )}
           <CardHeader className="flex-row items-center justify-between">
             <div>
               <CardTitle>{activeGroupName}</CardTitle>
@@ -764,6 +923,7 @@ export default function KnowledgePage() {
               {!systemGroup && (
                 <p className="mt-1 text-xs text-muted-foreground">
                   当前目录：{selectedDir || '根目录'}
+                  <span className="ml-2">· 可将文件夹拖入文档区，保留目录结构</span>
                   {selectedDir && (
                     <button type="button" onClick={() => setSelectedDir('')} className="ml-2 text-primary hover:underline">
                       回到根目录
@@ -891,16 +1051,9 @@ export default function KnowledgePage() {
               <div
                 className="flex flex-col items-center justify-center gap-2 px-5 py-12 text-muted-foreground cursor-pointer hover:bg-secondary/30 transition-colors"
                 onClick={() => fileInputRef.current?.click()}
-                onDragOver={(e) => { e.preventDefault(); }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                    handleUploadFiles(e.dataTransfer.files);
-                  }
-                }}
               >
                 <Upload className="size-10 opacity-30" />
-                <p className="text-sm">点击或拖拽文件到此处上传（支持批量）</p>
+                <p className="text-sm">点击上传，或将文件/文件夹拖到文档区域</p>
                 <p className="text-xs">支持 PDF、Word、Excel、CSV、TXT、Markdown</p>
               </div>
             )}
@@ -942,14 +1095,6 @@ export default function KnowledgePage() {
                     <div
                       key={d.name + i}
                       className="flex items-center gap-4 px-5 py-4 transition-colors hover:bg-secondary/50"
-                      onDragOver={(e) => { if (canUpload) e.preventDefault(); }}
-                      onDrop={(e) => {
-                        if (!canUpload) return;
-                        e.preventDefault();
-                        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                          handleUploadFiles(e.dataTransfer.files);
-                        }
-                      }}
                     >
                       {canDelete && batchMode && (
                         <input
