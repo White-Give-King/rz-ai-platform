@@ -359,6 +359,14 @@ export function DrillAuditBoard({
       }
     }
     const rowMap = new Map<string, MatrixRow>();
+    const planByWeek = new Map<string, DrillAuditPlanRow>();
+    for (const p of data.plan_rows ?? []) {
+      for (const week of p.weeks ?? []) {
+        if (week.week_id && !planByWeek.has(week.week_id)) {
+          planByWeek.set(week.week_id, p);
+        }
+      }
+    }
     const ensureRow = (
       deptName: string, planKey: string, plan: string, speciality: string,
       deptId: string, planYear: number,
@@ -384,9 +392,16 @@ export function DrillAuditBoard({
       for (const w of p.weeks ?? []) row.scheduled.set(w.key, w);
     }
     for (const w of scoped) {
+      // 历史审查记录可能没有 plan_id；week_id 能唯一定位它所属的计划，
+      // 否则同一个计划会被错误拆成“计划行”和“已审行”两行。
+      const planned = planByWeek.get(w._id);
       const row = ensureRow(
-        w.dept_name, w.plan_id || w.plan_name, w.plan_name, w.speciality,
-        w.dept_id, w.year || Number((w.stime || '').slice(0, 4)) || 0,
+        planned?.dept_name || w.dept_name,
+        planned?.plan_id || w.plan_id || w.plan_name,
+        planned?.plan_name || w.plan_name,
+        planned?.speciality || w.speciality,
+        planned?.dept_id || w.dept_id,
+        planned?.year || w.year || Number((w.stime || '').slice(0, 4)) || 0,
       );
       row.cells.set(weekColKey(w), w);
     }

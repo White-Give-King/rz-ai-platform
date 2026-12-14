@@ -41,7 +41,7 @@ export function DrillAuditPanel() {
 
   const load = useCallback(async () => {
     try {
-      setData(await getDrillAuditOverview('', full));
+      setData(await getDrillAuditOverview('', !full));
       if (full) setLoadedFull(true);
     } catch {
       // 面板是附加信息，取不到不打断合规页
@@ -73,7 +73,7 @@ export function DrillAuditPanel() {
     let alive = true;
     const tick = async () => {
       try {
-        const next = await getDrillAuditOverview('', full);
+        const next = await getDrillAuditOverview('', !full);
         if (alive) setData(next);
       } catch {
         // 网络抖动继续轮询

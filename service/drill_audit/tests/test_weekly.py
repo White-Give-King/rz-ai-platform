@@ -5,6 +5,7 @@
 
 import asyncio
 from datetime import date, datetime
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from service.drill_audit import weekly
@@ -146,6 +147,29 @@ def t_week_candidates():
   assert weekly.week_candidates([{}], today, 14) == []
 
 
+def t_plan_matrix_keeps_distinct_plan_ids():
+  async def fake_list_plans():
+    return [
+      {
+        'plan_id': 'p2025', 'plan_name': '制冷单元故障应急操作演练',
+        'dept_id': 'd1', 'dept_name': 'A1', 'speciality': '制冷', 'year': 2025,
+        'weeks': [{'key': '2025-W3', 'week_id': 'w2025'}],
+      },
+      {
+        'plan_id': 'p2026', 'plan_name': '制冷单元故障应急操作演练',
+        'dept_id': 'd1', 'dept_name': 'A1', 'speciality': '制冷', 'year': 2026,
+        'weeks': [{'key': '2026-W3', 'week_id': 'w2026'}],
+      },
+    ]
+
+  with patch.object(weekly.store, 'list_plans', fake_list_plans):
+    rows, columns = asyncio.run(weekly._plan_matrix())
+
+  assert len(rows) == 2, rows
+  assert {row['plan_id'] for row in rows} == {'p2025', 'p2026'}
+  assert [column['key'] for column in columns] == ['2025-W3', '2026-W3']
+
+
 def t_summarize():
   assert weekly.summarize([]) == '本轮没有需要审查的演练周'
   records = [
@@ -200,7 +224,8 @@ def t_run_selected_weeks():
 
 def main():
   checks = [t_parse_day, t_is_due, t_period_of, t_years_to_scan,
-            t_week_key, t_plan_roster, t_week_candidates, t_summarize,
+            t_week_key, t_plan_roster, t_week_candidates,
+            t_plan_matrix_keeps_distinct_plan_ids, t_summarize,
             t_run_selected_weeks]
   for fn in checks:
     fn()
